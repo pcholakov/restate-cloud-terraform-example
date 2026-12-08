@@ -85,7 +85,7 @@ function apply(version: string | null, image: string): Record<string, { role: st
     throw new Error(`apply failed:\n${(err.stdout ?? "").slice(-6000)}${err.stderr ?? ""}`);
   }
   log(`apply took ${Math.round((Date.now() - started) / 1000)}s`);
-  for (const line of applyLog.split("\n").filter((l) => /\(local-exec\): (Registered|Promoted|Already registered|Re-discovered|Deregistered|No deployment|Refusing)/.test(l))) {
+  for (const line of applyLog.split("\n").filter((l) => /\(local-exec\): (Registered|Promoted|Already registered|Deregistered|No deployment|Refusing)/.test(l))) {
     log(`  ${line.trim()}`);
   }
   writeFileSync(`${root}.e2e/last-apply.json`, JSON.stringify({ version, image }));
@@ -118,12 +118,17 @@ async function query(sql: string): Promise<any[]> {
   return (await admin("/query", { method: "POST", body: JSON.stringify({ query: sql }) })).rows;
 }
 
-async function deploymentsByTunnel(): Promise<Record<string, { id: string; endpoint: string }>> {
-  const rows = await query("SELECT id, endpoint FROM sys_deployment");
-  const byTunnel: Record<string, { id: string; endpoint: string }> = {};
-  for (const row of rows) {
-    const match = /\/(probe--[a-z0-9-]+)\//.exec(row.endpoint);
-    if (match) byTunnel[match[1]] = row;
+type Deployment = { id: string; uri: string; metadata: Record<string, string> };
+
+// The module's deployments, found the way the module finds them: by the metadata it registers them with.
+async function deploymentsByTunnel(): Promise<Record<string, Deployment>> {
+  const { deployments } = await admin("/deployments");
+  const byTunnel: Record<string, Deployment> = {};
+  for (const deployment of deployments) {
+    const metadata: Record<string, string> = deployment.metadata ?? {};
+    if (metadata["restate.dev/fargate-service"] === "probe" && metadata["restate.dev/fargate-cluster"] === cluster) {
+      byTunnel[`probe-${metadata["restate.dev/fargate-version"]}`] = { id: deployment.id, uri: deployment.uri, metadata };
+    }
   }
   return byTunnel;
 }
@@ -170,11 +175,17 @@ async function main() {
   const uri = JSON.parse(run("terraform", ["-chdir=infra/service", "output", "-json", "current_deployment_uri"]));
   log(`module deployment URI: ${uri}`);
   let deployments = await deploymentsByTunnel();
-  check(deployments["probe--v1"] !== undefined, "Restate has a deployment for probe--v1", deployments["probe--v1"]);
-  check(/\(local-exec\): Registered https:\/\/\S+probe--v1\//.test(applyLog), "the apply shows the registration script's output");
-  const v1DeploymentId = deployments["probe--v1"]?.id;
-  const onV1 = await whoamiUntil({ build: b1Tag, tunnel: "probe--v1" });
-  check(onV1.build === b1Tag && onV1.tunnel === "probe--v1", "whoami is served by b1 under probe--v1", onV1);
+  check(deployments["probe-v1"] !== undefined, "Restate has a deployment for probe-v1", deployments["probe-v1"]);
+  check(
+    /\/probe-v1\/http\/in-process\/9080\/?$/.test(deployments["probe-v1"]?.uri ?? "") &&
+      deployments["probe-v1"]?.metadata["restate.dev/fargate-version"] === "v1",
+    "probe-v1 is registered at its tunnel URL with service, version and cluster metadata",
+    deployments["probe-v1"],
+  );
+  check(/\(local-exec\): Registered https:\/\/\S+probe-v1\//.test(applyLog), "the apply shows the registration script's output");
+  const v1DeploymentId = deployments["probe-v1"]?.id;
+  const onV1 = await whoamiUntil({ build: b1Tag, tunnel: "probe-v1" });
+  check(onV1.build === b1Tag && onV1.tunnel === "probe-v1", "whoami is served by b1 under probe-v1", onV1);
 
   // 2. A long invocation that will be pinned to v1's deployment.
   const { invocationId } = await ingress("/Probe/sleepy/send", sleepSeconds);
@@ -186,10 +197,10 @@ async function main() {
   const b2 = build(b2Tag);
   versions = apply("v1", b2);
   deployments = await deploymentsByTunnel();
-  check(deployments["probe--v1"]?.id === v1DeploymentId, "in-place roll keeps v1's deployment id", deployments["probe--v1"]);
-  check(!/terraform_data\.registration: (Destroying|Creating)/.test(applyLog), "an in-place roll leaves the registration alone (rediscover_in_place is off)");
-  const afterRoll = await whoamiUntil({ build: b2Tag, tunnel: "probe--v1" });
-  check(afterRoll.build === b2Tag, "whoami is served by the new image under probe--v1", afterRoll);
+  check(deployments["probe-v1"]?.id === v1DeploymentId, "in-place roll keeps v1's deployment id", deployments["probe-v1"]);
+  check(!/terraform_data\.registration: (Destroying|Creating)/.test(applyLog), "an in-place roll leaves the registration alone");
+  const afterRoll = await whoamiUntil({ build: b2Tag, tunnel: "probe-v1" });
+  check(afterRoll.build === b2Tag, "whoami is served by the new image under probe-v1", afterRoll);
 
   // 4. New version.
   const b3Tag = `b3-${Date.now()}`;
@@ -197,16 +208,16 @@ async function main() {
   versions = apply("v2", b3);
   check(versions.v1?.role === "serving" && versions.v2?.role === "current", "v1 serving and v2 current after the bump", versions);
   deployments = await deploymentsByTunnel();
-  check(deployments["probe--v2"] !== undefined, "Restate has a deployment for probe--v2", deployments["probe--v2"]);
-  const onV2 = await whoamiUntil({ build: b3Tag, tunnel: "probe--v2" });
-  check(onV2.tunnel === "probe--v2", "new invocations go to probe--v2", onV2);
+  check(deployments["probe-v2"] !== undefined, "Restate has a deployment for probe-v2", deployments["probe-v2"]);
+  const onV2 = await whoamiUntil({ build: b3Tag, tunnel: "probe-v2" });
+  check(onV2.tunnel === "probe-v2", "new invocations go to probe-v2", onV2);
 
   // 5. The next apply sees v1 superseded but pinned, and scales it down.
   versions = apply("v2", b3);
   check(versions.v1?.role === "draining", "v1 is draining while the sleepy invocation is pinned to it", versions);
-  const v1Service = ecsService("probe--v1");
+  const v1Service = ecsService("probe-v1");
   check(v1Service?.desiredCount === 1, "draining v1 runs superseded_desired_count tasks", v1Service?.desiredCount);
-  check(ecsService("probe--v2")?.desiredCount === 2, "current v2 runs desired_count tasks");
+  check(ecsService("probe-v2")?.desiredCount === 2, "current v2 runs desired_count tasks");
 
   // 6. Going back to v1 while v2 holds latest plans a rollback, which promotes v1. Plan only: v1 must stay superseded
   // for the pinned invocation's checks. Steps 9 and 10 apply a rollback.
@@ -227,16 +238,16 @@ async function finish(invocationId: string, b3: string) {
     await new Promise((r) => setTimeout(r, 15_000));
   }
   const result = await ingress(`/restate/invocation/${invocationId}/output`, undefined, "GET");
-  check(result.started?.tunnel === "probe--v1" && result.finished?.tunnel === "probe--v1", "pinned invocation started and finished on probe--v1", result);
+  check(result.started?.tunnel === "probe-v1" && result.finished?.tunnel === "probe-v1", "pinned invocation started and finished on probe-v1", result);
 
   // 8. Once drained, the next apply removes v1 from Restate and ECS.
   const versions = apply("v2", b3);
   check(Object.keys(versions).join(",") === "v2", "only v2 remains", versions);
   const deployments = await deploymentsByTunnel();
-  check(deployments["probe--v1"] === undefined, "probe--v1 is deregistered", Object.keys(deployments));
-  check(/\(local-exec\): Deregistered dp_\S+ \(\/\S+\/probe--v1\/\)/.test(applyLog), "the apply shows the deregistration script's output");
-  const removed = ecsService("probe--v1");
-  check(removed === undefined || removed.status !== "ACTIVE", "probe--v1's ECS service is deleted", removed?.status);
+  check(deployments["probe-v1"] === undefined, "probe-v1 is deregistered", Object.keys(deployments));
+  check(/\(local-exec\): Deregistered dp_\S+ \(probe version v1\)/.test(applyLog), "the apply shows the deregistration script's output");
+  const removed = ecsService("probe-v1");
+  check(removed === undefined || removed.status !== "ACTIVE", "probe-v1's ECS service is deleted", removed?.status);
 
   await rollback(b3);
 
@@ -246,7 +257,7 @@ async function finish(invocationId: string, b3: string) {
 
 // Steps 9 to 11: a version with a derived key, a rollback to v2 by promotion, and the cleanup of the derived version.
 async function rollback(b3: string) {
-  const v2DeploymentId = (await deploymentsByTunnel())["probe--v2"]?.id;
+  const v2DeploymentId = (await deploymentsByTunnel())["probe-v2"]?.id;
 
   // 9. service_version unset: the module derives the key from the task settings.
   const b4Tag = `b4-${Date.now()}`;
@@ -255,23 +266,23 @@ async function rollback(b3: string) {
   const derived: string = JSON.parse(run("terraform", ["-chdir=infra/service", "output", "-json", "current_version"]));
   check(/^[0-9a-f]{12}$/.test(derived) && versions[derived]?.role === "current" && versions.v2?.role === "serving",
     "a derived 12-character key is current, v2 still serving", { derived, versions });
-  const onDerived = await whoamiUntil({ build: b4Tag, tunnel: `probe--${derived}` });
-  check(onDerived.tunnel === `probe--${derived}`, "new invocations go to the derived version", onDerived);
+  const onDerived = await whoamiUntil({ build: b4Tag, tunnel: `probe-${derived}` });
+  check(onDerived.tunnel === `probe-${derived}`, "new invocations go to the derived version", onDerived);
 
   // 10. Back to v2, which is still registered: a rollback promotes its deployment.
   versions = apply("v2", b3);
   const promoted: boolean = JSON.parse(run("terraform", ["-chdir=infra/service", "output", "-json", "promoted"]));
-  check(promoted && /\(local-exec\): Promoted dp_\S+ \S+probe--v2\//.test(applyLog), "the apply promotes v2", promoted);
+  check(promoted && /\(local-exec\): Promoted dp_\S+ \S+probe-v2\//.test(applyLog), "the apply promotes v2", promoted);
   const deployments = await deploymentsByTunnel();
-  check(deployments["probe--v2"]?.id === v2DeploymentId, "the rollback keeps v2's deployment id", { before: v2DeploymentId, after: deployments["probe--v2"]?.id });
-  const onV2 = await whoamiUntil({ tunnel: "probe--v2" });
-  check(onV2.tunnel === "probe--v2", "new invocations go to probe--v2 again", onV2);
+  check(deployments["probe-v2"]?.id === v2DeploymentId, "the rollback keeps v2's deployment id", { before: v2DeploymentId, after: deployments["probe-v2"]?.id });
+  const onV2 = await whoamiUntil({ tunnel: "probe-v2" });
+  check(onV2.tunnel === "probe-v2", "new invocations go to probe-v2 again", onV2);
 
   // 11. The derived version, superseded with nothing pinned, is removed on the next apply.
   versions = apply("v2", b3);
   check(Object.keys(versions).join(",") === "v2", "only v2 remains after the rollback", versions);
-  check((await deploymentsByTunnel())[`probe--${derived}`] === undefined, "the derived version is deregistered");
-  const removed = ecsService(`probe--${derived}`);
+  check((await deploymentsByTunnel())[`probe-${derived}`] === undefined, "the derived version is deregistered");
+  const removed = ecsService(`probe-${derived}`);
   check(removed === undefined || removed.status !== "ACTIVE", "the derived version's ECS service is deleted", removed?.status);
 }
 

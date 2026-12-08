@@ -15,16 +15,16 @@ against a real Restate Cloud environment and ECS Fargate. It doubles as a worked
 
 | Step | Apply | Checks |
 | --- | --- | --- |
-| 1 | `v1`, image b1 | Only v1 exists; Restate has its deployment; the probe answers from `probe--v1` |
+| 1 | `v1`, image b1 | Only v1 exists; Restate has its deployment; the probe answers from `probe-v1` |
 | 2 | (none) | Starts `Probe/sleepy`, which journals where it started, sleeps 20 minutes, and reports where it finished |
 | 3 | `v1`, image b2 | In-place roll: same Restate deployment id; the probe answers from b2 |
-| 4 | `v2`, image b3 | v1 is still serving and v2 is current; new calls go to `probe--v2` |
+| 4 | `v2`, image b3 | v1 is still serving and v2 is current; new calls go to `probe-v2` |
 | 5 | `v2` again | v1 is draining (the sleeping invocation is pinned to it) and scaled to 1 task; v2 has 2 |
 | 6 | plan `v1` | Going back to the superseded `v1` plans a rollback (`promoted = true`) |
-| 7 | (none) | The sleeping invocation started and finished on `probe--v1` |
+| 7 | (none) | The sleeping invocation started and finished on `probe-v1` |
 | 8 | `v2` again | v1 is deregistered from Restate and its ECS service is deleted |
 | 9 | no `service_version`, image b4 | The module derives a 12-character key; it becomes current, v2 keeps serving |
-| 10 | `v2` again | A rollback: v2's deployment is promoted, keeping its deployment id, and new calls go to `probe--v2` |
+| 10 | `v2` again | A rollback: v2's deployment is promoted, keeping its deployment id, and new calls go to `probe-v2` |
 | 11 | `v2` again | The derived version is deregistered and its ECS service deleted |
 | teardown | destroy, then `force_destroy = true` | A plain destroy refuses to deregister v2 and keeps its ECS service; with `force_destroy` applied first, the destroy removes every version |
 

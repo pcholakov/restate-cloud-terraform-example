@@ -20,13 +20,14 @@ if [[ -f .e2e/last-apply.json ]]; then
   terraform -chdir=infra/service init -input=false -upgrade >/dev/null
 
   # Without force_destroy, a destroy must refuse to deregister the current version and keep its ECS service.
-  current="probe--$(terraform -chdir=infra/service output -raw current_version)"
+  version="$(terraform -chdir=infra/service output -raw current_version)"
+  current="probe-${version}"
   cluster="$(terraform -chdir=infra/base output -raw cluster_arn)"
   if refusal="$(terraform -chdir=infra/service destroy -auto-approve -input=false -no-color "${vars[@]}" 2>&1)"; then
     echo "FAIL: destroy without force_destroy succeeded" >&2
     exit 1
   fi
-  grep -q "Refusing to remove .*${current}" <<<"$refusal" || { echo "FAIL: destroy failed for another reason:" >&2; tail -30 <<<"$refusal" >&2; exit 1; }
+  grep -q "Refusing to remove probe version ${version}" <<<"$refusal" || { echo "FAIL: destroy failed for another reason:" >&2; tail -30 <<<"$refusal" >&2; exit 1; }
   status="$(aws ecs describe-services --cluster "$cluster" --services "$current" --query 'services[0].status' --output text)"
   [[ "$status" == ACTIVE ]] || { echo "FAIL: ${current} is ${status} after the refused destroy" >&2; exit 1; }
   echo "PASS destroy without force_destroy refused and kept ${current}"
