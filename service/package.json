@@ -1,0 +1,9 @@
+{
+  "name": "fargate-tf-e2e-probe",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@restatedev/restate-sdk": "1.18.3",
+    "@restatedev/restate-sdk-tunnel": "1.18.3"
+  }
+}
